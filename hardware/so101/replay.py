@@ -137,6 +137,16 @@ class Follower:
             if result != scs.COMM_SUCCESS:
                 raise OSError(f"Could not turn on the torque of motor {m} on the {self.name} arm")
 
+    def torque_off(self):
+        """Every motor limp. OSError naming the motors that did not take it."""
+        failed = []
+        for m in MOTOR_IDS:
+            result, _ = self.packet.write1ByteTxRx(self.port, m, ADDR_TORQUE_ENABLE, 0)
+            if result != scs.COMM_SUCCESS:
+                failed.append(m)
+        if failed:
+            raise OSError(f"Could not turn off the torque of motors {failed} on the {self.name} arm")
+
     def set_p_gain(self, gain):
         """Write the position loop's P gain of joints 1 to 5 and read it back; the gripper keeps its own. Written on
         every run, as the torque limit is."""
@@ -589,6 +599,9 @@ def parse(argv):
     p.add_argument("--torque-limit", type=torque_arg, default=100, metavar="PERCENT",
                    help="cap every joint's torque, so a collision stalls gently; lifted when the run ends at the idle "
                         "pose, left on after a stop")
+    p.add_argument("--release-after", action="store_true",
+                   help="when the run ends at the idle pose, turn the torque off so the motors do not hold it; "
+                        "the next run turns it on again. An arm with no idle pose keeps its torque")
     p.add_argument("--p-gain", type=p_gain_arg, default=P_GAIN, metavar="GAIN",
                    help="position loop gain written to joints 1 to 5 before the run (factory 32, which shakes); "
                         "lower is smoother and softer")
@@ -791,6 +804,13 @@ def move(args, progress, traj, followers, ticks, motors, present, at, idle, firs
             else:
                 f.set_torque_limits(FULL_TORQUE_LIMIT)
                 print(f"{side} ({f.name}): torque cap lifted, every joint is back at full torque.")
+    if args.release_after:
+        for side, f in followers.items():
+            if idle[side] is None:
+                print(f"{side} ({f.name}) has no idle pose to rest in: its torque stays on.")
+            else:
+                f.torque_off()
+                print(f"{side} ({f.name}): torque off, the arm is limp in its idle pose.")
     return 0
 
 
