@@ -43,7 +43,7 @@ HERE = Path(__file__).parent
 CAMERA = HERE / "camera.json"
 INSET = 0.01          # m: the pinch lands this far in from the corner along the cloth's diagonal, unless the
                       # calibration holds its own ("inset", from calibrate --inset)
-SIDE_TOL = 0.15       # a detected side this far off the cloth's side (fraction) is not the cloth
+SIDE_TOL = 0.25       # a detected side this far off the cloth's side (fraction) is not the cloth
 REACH_TOL = 0.006     # m: a pinch the arm model misses by more than this is out of reach
 OVERSHOOT = (0.0, 0.0)    # m (forward, outward): how far past the point they are sent to the fingertips land, unless
                          # the calibration holds its own ("overshoot"); outward is away from the other arm
@@ -175,15 +175,39 @@ def look_arms(rgb, cal, keep=None):
     mask = ndimage.binary_fill_holes(labels == np.argmax(np.bincount(labels.ravel())[1:]) + 1)
     px = fold_score.square_corners(mask, cal["near"])
     names = ["near_left", "near_right", "far_right", "far_left"]
-    by_arm = {}
-    for side, H in arm_maps(cal).items():
-        frame = fold_score.apply(H, px)
-        sides = np.linalg.norm(frame - np.roll(frame, -1, axis=0), axis=1)
-        if np.any(np.abs(sides / cal["side"] - 1.0) > SIDE_TOL):
-            raise ValueError(f"the shape has sides {np.round(sides * 100, 1)} cm in the {side} arm's map, not a "
+    maps = arm_maps(cal)
+    lengths = edge_lengths(px, maps)
+    for edge in lengths:
+        if abs(lengths[edge] / cal["side"] - 1.0) > SIDE_TOL:
+            raise ValueError(f"the shape's {edge} edge is {lengths[edge] * 100:.1f} cm, not a "
                              f"{cal['side'] * 100:.0f} cm cloth: an arm or a shadow may be touching its outline")
-        by_arm[side] = dict(zip(names, frame))
+    by_arm = {}
+    for side, H in maps.items():
+        by_arm[side] = dict(zip(names, fold_score.apply(H, px)))
     return by_arm, dict(zip(names, px))
+
+
+def edge_lengths(px, maps):
+    """{"near", "right", "far", "left": m} of the outline with corners `px` (near-left, near-right, far-right,
+    far-left), each stretch measured through the map of the arm on its side.
+
+    An arm's map holds where that arm touched the table, from its own side to about the middle, and can be far off
+    at the other arm's corners. So a side edge goes through its own arm's map, and the near and far edges are
+    measured in two halves that meet at the edge's middle: the left half through the left arm's map, the right
+    half through the right arm's."""
+    px = np.asarray(px, float)
+    near_left, near_right, far_right, far_left = px
+
+    def through(side, a, b):
+        ends = fold_score.apply(maps[side], np.array([a, b]))
+        return float(np.linalg.norm(ends[1] - ends[0]))
+
+    near_middle = (near_left + near_right) / 2
+    far_middle = (far_left + far_right) / 2
+    return {"near": through("left", near_left, near_middle) + through("right", near_middle, near_right),
+            "right": through("right", near_right, far_right),
+            "far": through("left", far_left, far_middle) + through("right", far_middle, far_right),
+            "left": through("left", far_left, near_left)}
 
 
 def fold_points_arms(by_arm, inset=INSET):

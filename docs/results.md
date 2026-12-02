@@ -3060,3 +3060,146 @@ because `--pinch-tilt` buys the angle by moving the pinch into the cloth. Read w
 moving finger comes in along the table from about 3.8 cm out), the grab on this cloth looks like the moving finger
 hooking the far edge against the fixed one; landing on top of the cloth it slides over. Not shown directly: no run
 yet has the right arm both near the edge and on the table.
+
+## Parts two joints apart overlap inside the motor limits; gamepad controls by claw buttons (2026-11-23)
+
+Model only (so101_nexus collision shapes, base solid, MuJoCo 3.11.0), no arm moved. For each arm, 4000 poses
+drawn evenly between its recorded limits on all six joints (numpy `default_rng(0)`, arm 2 drawn first), and the
+nearest distance between parts two joints apart, which `collision.py` does not check. Negative = overlap.
+
+| pair | arm 2 nearest (mm) | arm 2 poses overlapping of 4000 | arm 1 nearest (mm) | arm 1 poses overlapping of 4000 | at the idle pose, arm 2 / arm 1 (mm) |
+|---|---|---|---|---|---|
+| base and upper arm | -12.3 | 52, 1.3% (95% Wilson 1.0 to 1.7) | -13.6 | 59, 1.5% (1.1 to 1.9) | -12.0 / -11.5 |
+| shoulder and forearm | -69.8 | 300, 7.5% (6.7 to 8.4) | -69.7 | 343, 8.6% (7.7 to 9.5) | -9.3 / -9.7 |
+| upper arm and wrist | -14.4 | 17, 0.4% (0.3 to 0.7) | -15.2 | 28, 0.7% (0.5 to 1.0) | 13.7 / 13.3 |
+| forearm and gripper | 15.1 | 0, 0% (0 to 0.1) | 12.7 | 0, 0% (0 to 0.1) | 32.9 / 33.1 |
+| wrist and moving jaw | -4.7 | 417, 10.4% (9.5 to 11.4) | -4.5 | 392, 9.8% (8.9 to 10.8) | 8.6 / 15.5 |
+
+So the motor limits alone let the forearm pass up to 7 cm into the shoulder housing and the wrist 1.5 cm into the
+upper arm. The folded idle pose already reads 9 to 12 mm of overlap on two pairs, where the real arm rests in
+contact: the model's shapes are fatter than the arm there by about that much. The wrist and moving jaw overlap only
+with the jaw past about 80 deg open at a roll of 45 to 120 deg (grid of 9 rolls by 8 openings, other joints at zero).
+
+The gamepad's pair check now holds the first four pairs to 5 mm, with a pair already inside a clearance allowed to
+move apart and not closer. Simulated servos from the saved idle poses of both arms, sticks held fully over for 3 s
+(150 steps), n = 1 run each, no seed:
+
+| start | stick | fingertips moved (cm, left / right) | steps refused |
+|---|---|---|---|
+| idle | up | 10.5 / 10.5 | 0 |
+| idle | toward the other arm | 7.8 / 8.2 | 0 |
+| idle | forward | 0 / 0 | 150, clearance within an arm |
+| idle | outward | 0 / 0 | 149, clearance within an arm |
+| idle | down or back | 0 / 0 | 150, out of reach |
+| idle | both claws opened | jaws only | 0 |
+| raised 10.5 cm | forward | 1.6 / 2.7 | 0 |
+| raised 10.5 cm | toward the other arm | 8.1 / 8.3 | 0 |
+| raised 10.5 cm | outward | 1.1 / 0.2 | 136, out of reach |
+| raised 10.5 cm | down | 8.2 / 8.2 | 33, out of reach |
+
+Forward and outward are slow or out of reach close to the folded pose: the jog keeps the fingers' direction, and
+near the base that leaves little room. One model pass over the 605 checked pairs takes about 1 ms on the Windows
+laptop, and a step makes at most 16, so the check alone can fill the 20 ms period. Not run on the arms.
+
+## Gamepad: sticks turn the base and reach along the arm; the pair check skips far parts (2026-11-23)
+
+On the rig the first gamepad drive moved, slowly, and one arm waited for the other (user, by feel, no
+measurement). Changed: stick sideways turns the base, forward and back reach along the way the arm faces, speeds
+10 cm/s and 45 deg/s with joints under 60 deg/s, each arm judged on its own. Simulated servos from the saved idle
+poses of both arms, sticks held fully over for 3 s (150 steps of 20 ms), n = 1 run each, no seed. Not yet run on
+the arms.
+
+| start | stick | fingertips moved (cm, left / right) | steps with an arm held |
+|---|---|---|---|
+| idle | up | 21.7 / 22.0 | 0 |
+| idle | sideways, toward the other arm | 2.5 / 4.5 (the base turns; the folded fingertip sits near the axis) | 0 |
+| idle | sideways, away from the other arm | 2.4 / 4.4 | 0 |
+| idle | forward | 0 / 0 | 150, clearance within an arm |
+| idle | back or down | 0 / 0 | 150, out of reach |
+| raised 22 cm | forward | 11.6 / 14.3 | 88, out of reach at the end of the reach |
+| raised 22 cm | down | 20.4 / 19.6 | 12, out of reach |
+
+Before the change the same 3 s gave 10.5 cm up and 1.6 / 2.7 cm forward (table above).
+
+The pair check measures a pair of parts only when their bounding spheres are within the pair's clearance. One
+step's 16 model passes over the 605 pairs on the Windows laptop, mean of 20 repeats: 16.2 ms measuring every
+pair, 2.4 ms with far pairs skipped (arms 16 cm apart at the fingertips) and 2.6 ms (fingertips crossing). The
+distances are the same with and without the skip on three pose pairs (`test_gamepad.py`). Whole simulated steps,
+serial time not included: 14 ms at worst.
+
+## Gamepad on the rig: refused by the arm's own parts from the folded pose (2026-11-23)
+
+Session log `runs/gamepad_20261123_221439.log` (the first on the arms with a log, both sticks kept over the
+table, started from the idle poses after a glide): 0 missed reads and 0 failed writes in 185 two-second counts
+(read while the session was still open), loop 3 ms idle and up to 24 ms moving, most lag 59 steps. Of its 159
+status lines, 52 were both arms
+refused with "clearance within an arm" and 58 one arm refused with it, 12 an arm out of reach. So the drop-outs
+were refusals by the check on parts two joints apart, not the servo link.
+
+In the model, sticks held fully over for 4 s from the saved idle poses with that check left out (simulated
+servos, n = 1 run each, no seed), the nearest those parts come, at idle and at their closest (mm, negative =
+overlap in the model):
+
+| stick | left arm | right arm | fingertips end (cm forward) |
+|---|---|---|---|
+| forward | shoulder and forearm -9.3 to -11.0; upper arm and wrist 13.7 to 12.0 | -9.7 to -10.9; 13.3 to 12.4 | 39.5 / 38.1 |
+| sideways, either way | base and upper arm -12.0 to -14.5 | -11.5 to -14.5 | 3.8 to 5.8 |
+| back, up, down | none closer | none closer | |
+
+Every direction but back, up and down brings a pair 1 to 3 mm closer than at idle, which the rule "inside its
+clearance, never closer" refused. With the elbow folded to its limit and the shoulder swung forward the same
+pair reads -32 mm at 40 deg and -50 mm at 100 deg. The check now holds those pairs to 5 mm closer than at the
+idle pose: from idle, 100 steps forward and 100 sideways each way are sent with none refused, and the folded
+elbow with the shoulder at 20 deg is still refused (`test_gamepad.py`). Not yet run on the arms.
+
+## Gamepad at twice the speed, in the model (2026-11-23)
+
+Simulated servos from the saved idle poses, sticks held fully over for 3 s, with the joint cap at the simulated
+panel's 50 deg/s (the real panel starts at 120 in gamepad mode), n = 1 run each, no seed: forward 32.4 / 32.7 cm
+with no step refused (11.6 / 14.3 cm at the old speeds, after a raise); up 21.5 / 21.7 cm; a whole simulated step
+15.6 ms at worst with the solver given 20 steps a move (8 before). The speeds themselves have not been run on the
+arms: on the rig a joint trailed its command by up to 59 steps at the old 50 deg/s cap, so at 120 deg/s about 140
+steps is to be expected, under the new limit of 205.
+
+## Gamepad on the rig: an arm moving with no stick held (2026-11-23)
+
+Session log `runs/gamepad_20261123_223141.log` (user: the right arm keeps drifting with nothing pressed). The
+loop takes 3 ms when it has nothing to send and 7 to 24 ms when it sends: over the 60 s of driving (28 two-second
+counts) it never took under 7 ms, so it was sending moves the whole time, and the status carried no note (no
+dragged point, nothing refused, nothing out of reach). For 16 s of that the most lag stayed at 16 to 34 steps,
+which is a slow steady move. The log did not hold the stick values, so the stick is the cause by elimination, not
+by reading: a stick resting further than 5000 raw units (15% of its travel) from the centre found at start is
+read as pushed. Most lag at the doubled speeds: 191 steps at the highest (0 missed reads, 0 failed writes).
+
+The dead zone is now 9000 raw units, and the log holds each stick's largest push and raw values every 2 s.
+
+## Gamepad: lifts refused with a joint at its limit (2026-11-23)
+
+On the rig (user): sometimes the arm cannot be lifted, or only after the wrist is moved. Session log
+`runs/gamepad_20261123_224936.log`: the left arm in up and down mode read "out of reach" on 17 status lines.
+
+Two causes in the code. The solver worked inside the arm model's limits, not the arm's recorded ones (deg, arm 2):
+
+| joint | model | recorded |
+|---|---|---|
+| pan | -110 to 110 | -119 to 120 |
+| shoulder lift | -100 to 100 | -103 to 104 |
+| elbow | -97 to 97 | -116 to 91 |
+| wrist | -95 to 95 | -99 to 99 |
+| roll | -157 to 163 | -168 to 168 |
+
+And a step was taken only if the solver made it to within a twentieth, so a lift that a pinned joint bends off the
+straight line was refused outright. In the model, arm 2, poses drawn evenly inside the recorded limits (pan within
+29 deg, fingertip 3 to 30 cm up and 8 cm or more forward, `default_rng(1)`), 4 cm straight up asked in ten steps,
+n = 300 poses a row; the count is of poses that rose 2 cm or more / under 0.5 cm:
+
+| joint held at its limit | exact steps only | a step that gets 30% of the way also taken |
+|---|---|---|
+| wrist, low end | 297 / 2 | 300 / 0 |
+| wrist, high end | 258 / 29 | 289 / 4 |
+| elbow folded | 283 / 8 | 297 / 3 |
+| elbow folded and wrist at its low end | 236 / 64 | 300 / 0 |
+
+Through the control loop's own step, 400 poses anywhere inside the limits (`default_rng(0)`, fingertip 5 to 30 cm
+up and 10 cm or more forward): 377 rose 2 cm or more before (17 out of reach, 6 short), 395 after (0 out of
+reach, 5 short). Model only; not run on the arms.

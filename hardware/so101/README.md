@@ -13,8 +13,13 @@ Where the first session on the real arms stopped, and what to do next. The secti
 - **Limits.** `check_limits.py` read every motor on both arms: min, max and homing offset match `limits.json`.
   Arm 2's joints 2 and 3 hold identical limits (870 / 3225); not swept by hand to confirm.
 - **Idle poses.** Recorded for both arms in the folded rest pose, where they stay with torque off.
-- **Twin (the 3D render).** `arm1/twin.json` is the calibration checked on the arm; `arm2/twin.json` is a copy of
-  it, not calibrated on arm 2 itself.
+- **3D view.** The panel draws each arm from `so101.urdf` with the real parts' meshes (the STL files of the
+  installed `so101_nexus` package, loaded with `urdf-loader` from the CDN that serves three.js), posed through the
+  arm model's tick map (`urdf.json`), so the picture is the arm the collision check sees. Checked in Chrome on a
+  stand-in servo bus: the drawn fingertip is where `kinematics.py` puts it. Not yet looked at beside the real arms.
+- **Twin.** Only the keyboard and the gripper drag use it: their arm maths runs in the page on rounded link lengths
+  from a straight-up reference. `arm1/twin.json` is the calibration checked on the arm; `arm2/twin.json` is a copy
+  of it, not calibrated on arm 2 itself.
 - **Panel (`ui.py`).** Driven on both real arms. It shows the LiDAR point cloud and records runs into `runs/`. The
   record button was tried with the real phone and a stand-in servo bus, not yet with the real arms.
 - **Phone.** Record3D over USB works on Windows once Apple Mobile Device Support is installed
@@ -314,6 +319,16 @@ arms instead, one map per arm, so the cloth plays no part in it and the bases ma
   refuses a picture of another size.
 - The cloth is searched for in front of both bases' front edges and within 60 cm of a base. The corners are named
   by the picture as before: the near edge is the one at `--near`, and the left arm takes the left corners.
+- The outline must be the cloth: each of its four edges within 25% of the cloth's side (`SIDE_TOL`). A side edge
+  is measured through its own arm's map, and the near and far edges in two halves, the left half through the left
+  arm's map and the right half through the right arm's. A map fitted with `--outer 0` holds on that arm's inner
+  strip only and can be far off at the other arm's corners. The tolerance was 15% until 2026-11-26: the maps
+  fitted that day read about 18% short just in front of the bases.
+- Settings found on the rig on 2026-11-26 for a 27 cm cloth, saved by one `calibrate` (the panel's Calibrate
+  button puts every one of them back to its default): `--cloth 0.27 --pinch-tilt 25 --pinch-height 0.009 0.01
+  --overshoot 0.024 0 0.03 0.03`. They hold for that day's phone and base positions.
+- A phone looking straight down hides the fingertip under the gripper on the near touches, so those clicks are
+  guesses. A slanted view from behind the arms shows it.
 - The map pairs each pixel with the point the arm was sent to, so a joint zero that is a little off is folded in.
   The fingertip rests 5 mm up in the arm model and a cloth corner lies on the table, which the camera's slant
   turns into a few mm along the table.
@@ -335,7 +350,8 @@ Stop, the last `look.png`, and the script's output as it prints.
 - Stop (and Esc) ends the script outright: the arms hold with torque on, and a torque cap set for the fold stays
   on the motors until the next fold or a power cycle.
 - Options: cloth colour (for Calibrate), speed, torque cap, grasp check (off by default: on a thin cloth it reads
-  a held corner as a miss and pinches again). Left is `arm2`, right is `arm1` (`fold_job.py`).
+  a held corner as a miss and pinches again). Left and right are the two followers in the order
+  `arms.json` lists them.
 - Every fold started here is recorded to `runs/<date_time>/` (see "Run logs"). Calibrate and Look are not.
 - A fold that fails to start gives the arms back. Mirror and Leader are refused while a fold has the arms.
 - The page only answers requests sent to `localhost` or `127.0.0.1` as JSON, so another web page open in the
@@ -484,6 +500,28 @@ python -m imitation.train --policy vision --root outputs/rig/datasets --dataset 
   the fold ended, and no episode is marked as ended. The trainer fills what follows an ended episode with zeros,
   which for these targets would teach "go to the zero pose".
 
+### Collecting episodes and correcting a policy from the panel (checked on a stand-in rig only)
+
+The panel (`ui.py`, with or without `--gamepad`) covers the loop of recording episodes, playing a trained network and
+correcting it. Building a dataset and training stay commands (step 3 above).
+
+- **Episodes.** Start recording, drive the fold, Stop recording. The take then shows Good, Bad and Discard. Good
+  and Bad write the `label.json` that `rig_dataset.py` reads; Discard deletes the take's folder. The count under it
+  covers every teleop recording in `runs/`. Start each take from the idle poses.
+- **Scripted folds as demonstrations.** A fold from the Fold button is recorded as it always was; when it ends the
+  Cloth fold section shows the same Good, Bad and Discard for it, and a count of the scripted folds in `runs/`.
+  Move the cloth a little between folds, or every demonstration is the same motion. Keep scripted folds and teleop
+  recordings in separate dataset versions: their rows last different times, which `build` refuses.
+- **Fold and learn** (Cloth fold section) runs `dagger_run.py` as Fold runs the scripted fold: the arms are lent,
+  the pauses become Continue, the run is recorded. "Network trust deg" is its `--trust-deg`: 0 lets the scripted
+  fold drive with the network watching. This trains DAgger's own network (see `DAGGER.md`), which never sees the
+  picture and cannot learn from teleop episodes.
+- **Trained policy** runs `camera_run.py` with the weights and the dataset version named there. The panel keeps the
+  phone, so the script reads the pictures from the panel (`--frames`, the panel's `/frame.npz`, `panel_phone.py`).
+  Take over stops the script, the arms come back holding where they are, and a recording marked as a correction
+  (`"correction": true` in its `meta.json`) starts: drive the rest of the fold, stop the recording and label it.
+  Never run on the arms, and there is no trained network yet.
+
 ### Playing a camera policy on the arms (`camera_run.py`, checked on a stand-in rig only)
 
 ```bash
@@ -617,14 +655,99 @@ XInput controller slot 0. On macOS install the dependencies in [the PowerA setup
 and close any other process reading the raw USB controller before launching the panel.
 
 The two followers must be configured side by side in `arms.json`, in left-to-right order, with the measured
-`spacing_cm` between the bases. The left stick drives `arm2` on this rig and the right stick drives `arm1`. Either
-stick moves its gripper across the table. Hold LB to use both stick Y axes for height. LT and RT toggle the
-corresponding jaws. Both arms must have torque enabled in the panel. Let the sticks rest at center while the panel
-calibrates them, then hold RB to enable motion. Release RB, press B, or use the panel's Stop button to hold both arms.
-A lost controller or stalled servo requires releasing RB and starting again. If raw USB has not sent its first
-input report, move a stick briefly and then let both sticks rest.
+`spacing_cm` between the bases. The left stick drives `arm2` on this rig and the right stick drives `arm1`.
+
+Everything that moves the arms is on the controller; driving is started and stopped on the panel.
+
+| on the controller | left arm | right arm |
+|---|---|---|
+| sideways turns the arm's base; forward and back reach the fingertip out and in the way the arm faces | left stick | right stick |
+| the arm up while held (15 cm/s, `LIFT_SPEED`) | LB | RB |
+| the arm down, faster the further the trigger is pulled | LT | RT |
+| tilt the wrist joint up, down, while held (60 deg/s, `WRIST_SPEED`) | D-pad up, down | Y, A |
+| turn the claw about the wrist, while held (90 deg/s, `ROLL_SPEED`) | D-pad left, right | X, B |
+| open the claw a little (30 deg, `CLAW_OPEN`) or shut it, one press each way | View (two squares) | Menu (three bars) |
+
+The claw buttons are `JAW_BUTTONS` in `gamepad.py`. The rear AGL and AGR buttons send nothing of their own: each
+copies whichever button it is set to on the controller itself.
+
+| on the panel | what it does |
+|---|---|
+| Drive / hold | starts driving, with the sticks centred and every button and trigger released; again holds both arms |
+| Go to idle | while stopped or holding: both arms glide to their saved idle poses; Stop ends the glide |
+| Stop, Space or Esc | stops both arms; Drive / hold drives again |
+
+Clicking a stick does nothing. In the 3D view, dragging an
+arm's orange ball while driving sends its fingertips to where the ball is dropped (Shift-drag: up and down).
+
+Both arms must have torque enabled in the panel. Let the sticks rest at center while the panel calibrates them,
+then press Drive / hold, with the sticks centred and every button and trigger released. The panel's Stop button
+or a lost controller holds both arms until Drive / hold is pressed again. If raw USB has not sent its first input report, move a stick
+briefly and then let both sticks rest. From the folded idle pose, raise an arm before reaching out with it.
+
+A missed encoder read skips that one step and driving stays on; only reads missed for 15 steps in a row (0.3 s,
+`MAX_FAILS`) switch it off. A command a servo did not take switches it off at once. The Gamepad group of the panel
+shows both sticks' readings: the value the loop acts on (-1 to 1, after the centre and the dead zone) and the raw
+value under it. Each `--gamepad` session writes
+`runs/gamepad_<date_time>.log`: a line whenever the status changes, and every 2 s the loop time, the reads and
+writes missed, the most a joint trailed its command, how far each stick was pushed (0 to 1) and the sticks' raw
+values at that moment. A stick within 9000 raw units of its centre counts as at rest (`DEAD_ZONE`, 27% of its
+travel): a released stick does not come back to the same place, and a stick read as pushed moves its arm. Read it before changing a setting.
+
+Every stretch of driving, from A to whatever ends it, and every glide to idle is also written to its own
+`runs/gamepad_<date_time>_<n>.csv`, one row a step (about 50 a second): the status, the buttons, triggers and both
+sticks (acted-on and raw), each arm's commanded and measured encoder steps, its joint angles in the model and its
+fingertip position. The row after a stretch ends holds why it ended.
+
+The solver works inside each arm's own recorded limits. A step it cannot make exactly, as when the wrist or the
+elbow is at its limit, is still taken when the fingertip gets at least 30% of the way in the asked direction
+(`FOLLOW_SHARE`), so a lift with a joint pinned still raises the arm, a little off the straight line.
+
+The two arms move at the same time and each on its own: an arm whose step is refused, out of reach, or more than
+about 9 deg behind its command holds while the other goes on (`MAX_LAG`; 0.15 s of its top speed where that is
+more, `LAG_TIME`), and the panel's status says which and why, with the loop's time per step. With a stick fully
+over the fingertip moves 20 cm/s and the base turns 90 deg/s; the wrist tilts 60 deg/s and a claw moves 90 deg/s
+(`REACH_SPEED`, `PAN_SPEED`, `WRIST_SPEED`, `JAW_SPEED` in `gamepad.py`). No joint goes over 120 deg/s
+(`MAX_JOINT_SPEED`) or the panel's speed slider, which starts at 120 in gamepad mode: pull it down to slow
+everything. A step covers the time since the last one, so a slow loop does not slow the arms.
+
+A dragged point goes to the controller loop (`POST /gamepad/target`: the arm and a point in its base frame, three
+numbers within a metre), which walks the fingertips to it at the sticks' speed through the same check. A point
+dragged past where the arm can go is moved to the nearest place it can: the solver is run toward it from the
+arm's pose with the joints inside their recorded limits, and the point is kept 1 cm above the model's table
+(`TIP_FLOOR`). A blue ball marks the point, moved or not, until the gripper is there. In the 3D view the left
+button is for the arm, the right button turns the view (with Shift it slides it) and the wheel zooms. A stick takes over from it, Stop drops it, and it is refused while
+driving is off. In gamepad mode only the gripper can be dragged; turning one joint by its part is for the panel
+without `--gamepad`.
+
+A wrist or claw turn lasts as long as its button is down. It stops at the joint's recorded limits and goes through
+the same check; the moving jaw against the wrist is not in that check. The panel's Drive / hold and Go to idle
+buttons reach the loop as `POST /gamepad/drive` and `POST /gamepad/home`, and count for the next step only.
+
+The glide to idle moves every joint of an arm straight to its idle value, the fastest at 30 deg/s
+(`HOME_SPEED`), through the same check as driving. The folded idle pose rests closer to itself than the clearances
+allow, so on the glide a pair may come as close as it is at idle and no closer. A glide that would touch the
+table or the other arm stops and says so: move the arm clear with the sticks and press Y again.
+
+Every step is checked in the two-arm model before it is sent. A joint stays inside its recorded limits. The model
+also holds what the limits of one motor cannot see:
+
+| checked | kept clear by |
+|---|---|
+| parts of one arm three or more joints apart (gripper and base, jaw and upper arm) | 10 mm |
+| parts of one arm two joints apart (forearm and shoulder housing, wrist and upper arm, upper arm and base) | 5 mm, or 5 mm closer than at the idle pose where that is less |
+| any part of one arm and any part of the other | 10 mm |
+| every moving part and the table plane at the bases | 2 mm |
+
+The model draws the folded idle pose up to 12 mm inside itself where the real arm rests clear, so parts two
+joints apart are judged against the idle pose: they may come 5 mm closer than they are there (`NEAR_SLACK`). A pair
+already inside its clearance may move apart and may not come closer. Not
+checked: parts next to each other (the motor limits hold those), the moving jaw against the wrist (the jaw runs at
+half torque), the cloth, cables, and anything else on the table. The model's table is not the real one and differs
+between the arms.
 
 Gamepad mode reserves the two followers and leaves the leader arm unopened. Start the panel without `--gamepad`
-to use keyboard, phone motion, mirror, leader, and cloth-fold controls. The panel's status shows when a proposed
-move is blocked. Clearance is evaluated in the configured two-arm model with the table plane at the bases.
-Physical validation assumes flat, aligned bases and a clear table around the arms.
+to use keyboard, phone motion, mirror, and leader controls. The Cloth fold section works in gamepad mode: a fold
+takes the arms from the controller, which reads and sends nothing until the fold ends, and then A drives again.
+Physical validation assumes flat, aligned
+bases and a clear table around the arms.

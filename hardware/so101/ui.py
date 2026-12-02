@@ -24,8 +24,10 @@ copies the leader's joint angles.
 """
 
 import argparse
+import importlib.util
 import io
 import json
+import math
 import os
 import secrets
 import socket
@@ -46,13 +48,16 @@ sys.path.insert(0, str(HERE.parent.parent))
 
 import arms  # noqa: E402
 import fold_job  # noqa: E402
+import panel_phone  # noqa: E402
 import panel_camera  # noqa: E402
+import replay  # noqa: E402
 import teleop_record  # noqa: E402
 from hardware.iphone_lidar.pointcloud import pack_frame, pack_no_points  # noqa: E402
 
 BAUDRATE = 1_000_000
 HTTP_PORT = 8101  # laptop only (127.0.0.1)
 PHONE_PORT = 8102  # HTTPS on the Wi-Fi: phones only give motion sensors to secure pages
+TAKEOVER_SECONDS = 5  # how long a stopped policy script gets to end and hand the arms back
 MOTOR_IDS = [1, 2, 3, 4, 5, 6]
 GRIPPER_ID = 6
 TICK_SECONDS = 0.02  # 50 Hz control loop
@@ -62,6 +67,7 @@ MAX_SPEED = 180  # deg/s ceiling for the speed slider
 MAX_BURST_SPEED = 270  # deg/s ceiling for one-off fast moves (punches); near the motor's top speed
 
 PAGE_FILE = HERE / "ui.html"
+URDF_FILE = HERE / "so101.urdf"
 PHONE_PAGE_FILE = HERE / "phone.html"
 CERT_FILE = HERE / "certs" / "cert.pem"
 KEY_FILE = HERE / "certs" / "key.pem"
@@ -141,6 +147,9 @@ class Arm:
         self.pending_torque = None
         self.pending_pose = None
         self.speed = DEFAULT_SPEED
+        # The map the collision check and the fold use, so the page draws the arm they see.
+        follower = replay.Follower(name)
+        self.model = {"zero": follower.zero, "sign": follower.sign}
         self.burst_speed = None  # temporary faster speed until the current pose is reached
         self.pending_burst = None
         self.twin = json.loads(self.twin_file.read_text()) if self.twin_file.exists() else None
@@ -323,6 +332,7 @@ class Arm:
                 "lent": self.lent,
                 "limits": self.limits,
                 "twin": self.twin,
+                "model": self.model,
                 "presets": self.load_presets(),
             }
 
@@ -335,6 +345,18 @@ class Arm:
                 measured.append(self.present[m])
                 target.append(self.target[m])
             return measured, target
+
+
+def mesh_files():
+    """{file name: path} of the arm's mesh files, which ship with the so101_nexus package. Empty without it."""
+    package = importlib.util.find_spec("so101_nexus")
+    if package is None:
+        return {}
+    folder = Path(package.submodule_search_locations[0]) / "assets" / "SO101" / "assets"
+    found = {}
+    for file in folder.glob("*.stl"):
+        found[file.name] = file
+    return found
 
 
 def cloud_blob(camera):
@@ -400,6 +422,8 @@ def make_handler(arms_by_name, camera, recording, token=None, fold=None, stop_fo
     """token=None: trusted (localhost). Otherwise every request must carry ?t=token,
     so only someone with the printed link can drive the arm over Wi-Fi."""
 
+    meshes = mesh_files()
+
     class Handler(BaseHTTPRequestHandler):
         def reply(self, body, content_type="application/json", status=200):
             data = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -438,6 +462,8 @@ def make_handler(arms_by_name, camera, recording, token=None, fold=None, stop_fo
                                for a in arms_by_name.values() if a.follows},
                     "speed": first.speed,
                     "gamepad": gamepad.status if gamepad is not None else None,
+                    "gamepad_tips": gamepad.tips_state() if gamepad is not None else None,
+                    "gamepad_sticks": gamepad.sticks_state() if gamepad is not None else None,
                 })
             elif path == "/phone":
                 self.reply(PHONE_PAGE_FILE.read_bytes(), "text/html")
@@ -451,10 +477,26 @@ def make_handler(arms_by_name, camera, recording, token=None, fold=None, stop_fo
                     self.reply(VENDOR_FILES[file_name].read_bytes(), "text/javascript")
                 else:
                     self.reply({"error": "not found"}, status=404)
+            elif path == "/so101.urdf":
+                self.reply(URDF_FILE.read_bytes(), "application/xml")
+            elif path.startswith("/assets/"):
+                # Only a name from the listing is served, so the request cannot reach another file.
+                file = meshes.get(path[len("/assets/"):])
+                if file is None:
+                    self.reply({"error": "not found"}, status=404)
+                else:
+                    self.reply(file.read_bytes(), "model/stl")
             elif path == "/record":
                 status = recording.status()
                 status["camera"] = camera.status()
                 self.reply(status)
+            elif path == "/frame.npz":
+                # The panel holds the phone: a script it runs (camera_run.py) reads the pictures here.
+                frame = camera.latest()
+                if frame is None:
+                    self.reply({"error": "no picture yet"}, status=404)
+                else:
+                    self.reply(panel_phone.pack(frame, camera.count()), "application/octet-stream")
             elif path == "/camera.jpg":
                 picture = camera_jpeg(camera)
                 if picture is None:
@@ -486,22 +528,93 @@ def make_handler(arms_by_name, camera, recording, token=None, fold=None, stop_fo
                 return
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or "{}")
             arm = arms_by_name.get(body.get("arm"))
-            if gamepad is not None and self.path in ("/goal", "/pose", "/idle", "/mirror", "/leader", "/fold/start"):
+            if gamepad is not None and self.path in ("/goal", "/pose", "/idle", "/mirror", "/leader"):
                 self.reply({"error": "The controller has exclusive control in gamepad mode"}, status=409)
+                return
+            if self.path in ("/gamepad/drive", "/gamepad/home"):
+                # The panel's Drive and idle buttons: the controller loop acts on them at its next step.
+                if gamepad is None:
+                    self.reply({"error": "not in gamepad mode"}, status=404)
+                    return
+                if self.path == "/gamepad/drive":
+                    gamepad.press_drive()
+                else:
+                    gamepad.press_home()
+                self.reply({"ok": True})
+                return
+            if self.path == "/gamepad/target":
+                # A fingertip point dragged in the 3D view: the arm's base frame, metres.
+                if gamepad is None:
+                    self.reply({"error": "not in gamepad mode"}, status=404)
+                    return
+                point = body.get("tip")
+                plausible = arm is not None and isinstance(point, list) and len(point) == 3
+                if plausible:
+                    for value in point:
+                        if isinstance(value, bool) or not isinstance(value, (int, float)):
+                            plausible = False
+                        elif not math.isfinite(value) or abs(value) > 1.0:
+                            plausible = False
+                if not plausible:
+                    self.reply({"error": "send an arm and a point of three numbers within a metre"}, status=400)
+                    return
+                if not gamepad.set_tip(arm.name, point):
+                    self.reply({"error": "Press Drive to drive, then drag"}, status=409)
+                    return
+                self.reply({"ok": True})
                 return
             if self.path.startswith("/fold/"):
                 if fold is None:
                     self.reply({"error": "not available here"}, status=404)
                     return
                 if self.path == "/fold/start":
-                    refusal = fold.start(body.get("mode"), body.get("options", {}))
+                    options = body.get("options", {})
+                    if body.get("mode") == "policy":
+                        options = dict(options)
+                        options["frames"] = f"http://127.0.0.1:{HTTP_PORT}/frame.npz"
+                    refusal = fold.start(body.get("mode"), options)
                     if refusal is not None:
                         self.reply({"error": refusal}, status=409)
+                        return
+                elif self.path == "/fold/label":
+                    word = body.get("label")
+                    if word not in ("good", "bad", "discard"):
+                        self.reply({"error": "label is good, bad or discard"}, status=400)
+                        return
+                    if not fold.label(word):
+                        self.reply({"error": "no finished fold to label"}, status=409)
                         return
                 elif self.path == "/fold/continue":
                     fold.go_on()
                 elif self.path == "/fold/stop":
                     fold.stop()
+                self.reply({"ok": True})
+                return
+            if self.path == "/policy/takeover":
+                # A person takes over from a policy that went wrong: the policy's script is stopped, the arms come
+                # back to the panel holding where they are, and what is driven from here on is recorded as a
+                # correction.
+                if fold is None:
+                    self.reply({"error": "not available here"}, status=404)
+                    return
+                fold.stop()
+                deadline = time.monotonic() + TAKEOVER_SECONDS
+                while fold.status()["state"] in fold_job.BUSY_STATES and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if fold.status()["state"] in fold_job.BUSY_STATES:
+                    self.reply({"error": "the policy's script did not stop"}, status=409)
+                    return
+                recording.start(correction=True)
+                self.reply({"ok": True})
+                return
+            if self.path == "/record/label":
+                word = body.get("label")
+                if word not in ("good", "bad", "discard"):
+                    self.reply({"error": "label is good, bad or discard"}, status=400)
+                    return
+                if not recording.label(word):
+                    self.reply({"error": "no finished recording to label"}, status=409)
+                    return
                 self.reply({"ok": True})
                 return
             if self.path in ARM_MOVES and arm is not None and arm.lent:
@@ -572,11 +685,11 @@ def main():
     args = parser.parse_args()
     names = args.arms or list(arms.ARMS)
     gamepad = None
+    followers = arms.followers(arms.CONFIG)
     if args.gamepad:
         from gamepad import Gamepad
+        from gamepad import MAX_JOINT_SPEED as gamepad_top_speed
 
-        leaders = set(arms.CONFIG.get("leaders", {}).values())
-        followers = [name for name in arms.CONFIG["arms"] if name not in leaders]
         if arms.CONFIG.get("layout") != "side_by_side" or len(followers) != 2:
             parser.error("--gamepad requires two side-by-side followers in arms.json, listed left then right")
         if args.arms and set(args.arms) != set(followers):
@@ -591,6 +704,15 @@ def main():
         if spacing is None:
             parser.error("--gamepad requires spacing_cm in arms.json")
         gamepad = Gamepad(*arms_by_name.values(), float(spacing) / 100)
+        # The panel's speed slider caps the controller too: start it at the controller's own top speed.
+        for arm in arms_by_name.values():
+            arm.speed = gamepad_top_speed
+        log_folder = HERE / "runs"
+        log_folder.mkdir(exist_ok=True)
+        log_file = log_folder / f"gamepad_{time.strftime('%Y%m%d_%H%M%S')}.log"
+        gamepad.log = open(log_file, "w", buffering=1, encoding="utf-8")
+        gamepad.csv_folder = log_folder
+        print(f"Gamepad log: {log_file}, and a gamepad_<date_time>_<n>.csv beside it for every stretch of driving")
         threading.Thread(target=gamepad.run, daemon=True).start()
     else:
         for arm in arms_by_name.values():
@@ -599,7 +721,7 @@ def main():
     # On its own thread: looking for the phone can block, and the arms must not wait for it.
     threading.Thread(target=camera.connect_loop, daemon=True).start()
     recording = teleop_record.TeleopRecording(arms_by_name, camera)
-    fold = fold_job.FoldJob(arms_by_name, camera)
+    fold = fold_job.FoldJob(arms_by_name, camera, followers)
     server = ThreadingHTTPServer(("127.0.0.1", HTTP_PORT), make_handler(arms_by_name, camera, recording, fold=fold,
                                                                            stop_fold=fold.stop, gamepad=gamepad))
 
